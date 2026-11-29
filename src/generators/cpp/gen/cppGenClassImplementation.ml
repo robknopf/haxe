@@ -90,12 +90,13 @@ let gen_function ctx tcpp_class is_static func =
     let callable_name = Printf.sprintf "__%s%s" tcpp_class.tcl_name func.tcf_name in
     let signature     = func_to_callable_string "::hx::Callable" func in
     if is_static then
+      (* Made on first use: an __init__, which runs before the class's __boot, may take the function as a value. *)
       Printf.sprintf
-        "%s %s::%s_dyn() { return _hx_alloc%s; }\n\n"
+        "%s %s::%s_dyn() { if (::hx::IsNull(_hx_alloc%s)) _hx_alloc%s = new (::hx::NewObjectType::NewObjConst) %s(); return _hx_alloc%s; }\n\n"
         signature
         tcpp_class.tcl_name
         func.tcf_name
-        callable_name |> output
+        callable_name callable_name callable_name callable_name |> output
     else
       Printf.sprintf
         "%s %s::%s_dyn() { return new %s(this); }\n\n"
@@ -133,7 +134,7 @@ let gen_static_closure_alloc ctx tcpp_class func =
   if (not func.tcf_is_virtual || not func.tcf_is_overriding) && func.tcf_is_reflective then
     let output = ctx.ctx_output in
     let callable_name = Printf.sprintf "__%s%s" tcpp_class.tcl_name func.tcf_name in
-    Printf.sprintf "_hx_alloc%s = new (::hx::NewObjectType::NewObjConst) %s();\n\n" callable_name callable_name |> output
+    Printf.sprintf "if (::hx::IsNull(_hx_alloc%s)) _hx_alloc%s = new (::hx::NewObjectType::NewObjConst) %s();\n\n" callable_name callable_name callable_name |> output
 
 let gen_dynamic_function ctx tcpp_class is_static func =
   let output          = ctx.ctx_output in
