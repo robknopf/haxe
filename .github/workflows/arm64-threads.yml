@@ -1,0 +1,122 @@
+# Runs the cppia threads test many times on arm64, with one compiler and one hxcpp per job.
+name: arm64 cppia threads
+on:
+  push:
+    branches: [ci-arm64-threads]
+  workflow_dispatch:
+
+env:
+  OCAML_VERSION: 5.3.0
+
+jobs:
+  threads:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: development
+            repository: HaxeFoundation/haxe
+            ref: e7082d677dbe5cbe5420d828edf3bc9babec6654
+            hxcpp: master
+          - name: development-old-hxcpp
+            repository: HaxeFoundation/haxe
+            ref: e7082d677dbe5cbe5420d828edf3bc9babec6654
+            hxcpp: 8f1b9ffa
+          - name: static-closure
+            repository: robknopf/haxe
+            ref: 03f9e212dce9cecb876b4849b814461b2630225f
+            hxcpp: master
+          - name: default-arg
+            repository: robknopf/haxe
+            ref: 68fda17fe0fa165aa739f11649558f0a4c69c76e
+            hxcpp: master
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 90
+    env:
+      PLATFORM: linux-arm64
+      OPAMYES: 1
+      OPAMROOT: /opt/opam
+      HAXE_STD_PATH: /usr/local/share/haxe/std
+      RUNS: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ matrix.repository }}
+          ref: ${{ matrix.ref }}
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Create opam root
+        run: sudo mkdir -p $OPAMROOT && sudo chown $USER $OPAMROOT
+
+      - name: Cache opam
+        id: cache-opam
+        uses: actions/cache@v6
+        with:
+          path: /opt/opam/
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ env.OCAML_VERSION }}-${{ hashFiles('./haxe.opam', './libs/') }}-2
+
+      - uses: ./.github/actions/setup-neko
+
+      - name: Install dependencies
+        run: |
+          set -ex
+          sudo apt-get update -qqy
+          sudo apt-get install -qqy opam libpcre2-dev zlib1g-dev libgtk2.0-dev libmbedtls-dev ninja-build
+
+      - name: Install OCaml libraries
+        if: steps.cache-opam.outputs.cache-hit != 'true'
+        run: |
+          set -ex
+          opam init -c ${{ env.OCAML_VERSION }}
+          opam pin add haxe . --no-action
+          opam install haxe --deps-only --assume-depexts
+
+      - name: Build Haxe
+        run: |
+          set -ex
+          eval $(opam env)
+          opam config exec -- make -s -j`nproc` STATICLINK=1 haxe
+          opam config exec -- make -s haxelib
+          sudo mkdir -p /usr/local/bin/ /usr/local/share/haxe/
+          sudo ln -s `pwd`/haxe /usr/local/bin/haxe
+          sudo ln -s `pwd`/haxelib /usr/local/bin/haxelib
+          sudo ln -s `pwd`/std /usr/local/share/haxe/std
+          haxe -version
+
+      - name: Install hxcpp and utest
+        run: |
+          set -ex
+          mkdir ~/haxelib
+          haxelib setup ~/haxelib
+          haxelib git utest https://github.com/haxe-utest/utest
+          haxelib git hxcpp https://github.com/HaxeFoundation/hxcpp ${{ matrix.hxcpp }}
+          HXCPP=$(haxelib libpath hxcpp)
+          git -C $HXCPP log -1 --format='hxcpp %h %cI %s'
+          haxe --cwd ${HXCPP}tools/hxcpp/ -D source-header='' compile.hxml
+          haxe --cwd ${HXCPP}project/ -D source-header='' compile-cppia-arm64.hxml
+
+      - name: Build the threads test
+        working-directory: tests/threads
+        run: haxe build.hxml --cppia export/cppia/threads.cppia
+
+      - name: Run it without the JIT
+        working-directory: tests/threads
+        run: |
+          fail=0
+          for i in $(seq 1 $RUNS); do
+            timeout 120 haxelib run hxcpp export/cppia/threads.cppia > run.log 2>&1 || { fail=$((fail+1)); echo "run $i failed ($?)"; grep -nE "THREAD ABORTED|Running cases|^ +test" run.log | tail -4; }
+          done
+          echo "no jit: $fail of $RUNS failed" | tee -a $GITHUB_STEP_SUMMARY
+
+      - name: Run it with the JIT
+        working-directory: tests/threads
+        env:
+          CPPIA_IS_JIT: 1
+        run: |
+          fail=0
+          for i in $(seq 1 $RUNS); do
+            timeout 120 haxelib run hxcpp export/cppia/threads.cppia -jit > run.log 2>&1 || { fail=$((fail+1)); echo "run $i failed ($?)"; grep -nE "THREAD ABORTED|Running cases|^ +test" run.log | tail -4; }
+          done
+          echo "jit: $fail of $RUNS failed" | tee -a $GITHUB_STEP_SUMMARY
