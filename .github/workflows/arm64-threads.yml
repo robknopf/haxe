@@ -13,23 +13,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: development
-            repository: HaxeFoundation/haxe
-            ref: e7082d677dbe5cbe5420d828edf3bc9babec6654
-            hxcpp: master
-          - name: development-old-hxcpp
-            repository: HaxeFoundation/haxe
-            ref: e7082d677dbe5cbe5420d828edf3bc9babec6654
-            hxcpp: 8f1b9ffa
-          - name: static-closure
-            repository: robknopf/haxe
-            ref: 03f9e212dce9cecb876b4849b814461b2630225f
-            hxcpp: master
-          - name: default-arg
-            repository: robknopf/haxe
-            ref: 68fda17fe0fa165aa739f11649558f0a4c69c76e
-            hxcpp: master
+        name: [a, b, c, d, e, f]
+        repository: [HaxeFoundation/haxe]
+        ref: [e7082d677dbe5cbe5420d828edf3bc9babec6654]
+        hxcpp: [master]
     name: ${{ matrix.name }}
     runs-on: ubuntu-22.04-arm
     timeout-minutes: 90
@@ -38,7 +25,7 @@ jobs:
       OPAMYES: 1
       OPAMROOT: /opt/opam
       HAXE_STD_PATH: /usr/local/share/haxe/std
-      RUNS: 40
+      RUNS: 150
     steps:
       - uses: actions/checkout@v7
         with:
@@ -63,7 +50,7 @@ jobs:
         run: |
           set -ex
           sudo apt-get update -qqy
-          sudo apt-get install -qqy opam libpcre2-dev zlib1g-dev libgtk2.0-dev libmbedtls-dev ninja-build
+          sudo apt-get install -qqy gdb opam libpcre2-dev zlib1g-dev libgtk2.0-dev libmbedtls-dev ninja-build
 
       - name: Install OCaml libraries
         if: steps.cache-opam.outputs.cache-hit != 'true'
@@ -95,28 +82,26 @@ jobs:
           HXCPP=$(haxelib libpath hxcpp)
           git -C $HXCPP log -1 --format='hxcpp %h %cI %s'
           haxe --cwd ${HXCPP}tools/hxcpp/ -D source-header='' compile.hxml
-          haxe --cwd ${HXCPP}project/ -D source-header='' compile-cppia-arm64.hxml
+          haxe --cwd ${HXCPP}project/ -D source-header='' -D HXCPP_DEBUG_LINK compile-cppia-arm64.hxml
+          lscpu | head -20
 
       - name: Build the threads test
         working-directory: tests/threads
         run: haxe build.hxml --cppia export/cppia/threads.cppia
 
-      - name: Run it without the JIT
+      - name: Run it under gdb until it crashes
         working-directory: tests/threads
         run: |
-          fail=0
+          EXE=$(haxelib libpath hxcpp)bin/LinuxArm64/Cppia
+          ls -l $(haxelib libpath hxcpp)bin/*/
+          crashes=0
           for i in $(seq 1 $RUNS); do
-            timeout 120 haxelib run hxcpp export/cppia/threads.cppia > run.log 2>&1 || { fail=$((fail+1)); echo "run $i failed ($?)"; grep -nE "THREAD ABORTED|Running cases|^ +test" run.log | tail -4; }
+            timeout 300 gdb -q -batch -ex "handle SIGSEGV stop print nopass" -ex "handle SIGBUS stop print nopass" -ex run \
+              -ex "bt 60" -ex "info registers" -ex "x/12i \$pc-24" -ex "info threads" -ex "thread apply all bt 40" \
+              --args $EXE export/cppia/threads.cppia > gdb.log 2>&1
+            if grep -qE "SIGSEGV|SIGBUS" gdb.log; then
+              crashes=$((crashes+1)); echo "===== run $i crashed"; grep -vE "^\[(New Thread|Thread .* exited)" gdb.log | head -700
+              [ $crashes -ge 3 ] && break
+            fi
           done
-          echo "no jit: $fail of $RUNS failed" | tee -a $GITHUB_STEP_SUMMARY
-
-      - name: Run it with the JIT
-        working-directory: tests/threads
-        env:
-          CPPIA_IS_JIT: 1
-        run: |
-          fail=0
-          for i in $(seq 1 $RUNS); do
-            timeout 120 haxelib run hxcpp export/cppia/threads.cppia -jit > run.log 2>&1 || { fail=$((fail+1)); echo "run $i failed ($?)"; grep -nE "THREAD ABORTED|Running cases|^ +test" run.log | tail -4; }
-          done
-          echo "jit: $fail of $RUNS failed" | tee -a $GITHUB_STEP_SUMMARY
+          echo "gdb: $crashes crashes in $i runs" | tee -a $GITHUB_STEP_SUMMARY
