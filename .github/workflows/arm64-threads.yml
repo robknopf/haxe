@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        name: [a, b, c, d, e, f]
+        name: [a, b, c, d]
         repository: [HaxeFoundation/haxe]
         ref: [e7082d677dbe5cbe5420d828edf3bc9babec6654]
         hxcpp: [master]
@@ -33,6 +33,12 @@ jobs:
           ref: ${{ matrix.ref }}
           submodules: recursive
           persist-credentials: false
+
+      - uses: actions/checkout@v7
+        with:
+          path: ci
+          persist-credentials: false
+      - run: cp -r ci/stress stress
 
       - name: Create opam root
         run: sudo mkdir -p $OPAMROOT && sudo chown $USER $OPAMROOT
@@ -89,19 +95,55 @@ jobs:
         working-directory: tests/threads
         run: haxe build.hxml --cppia export/cppia/threads.cppia
 
-      - name: Run it under gdb until it crashes
-        working-directory: tests/threads
+      - name: Build the stress test
+        run: |
+          python3 stress/gen.py stress/Main.hx
+          haxe --cwd stress --main Main --cppia stress.cppia
+
+      - name: "Unfixed: stress"
+        run: |
+          fail=0
+          for i in $(seq 1 3000); do
+            timeout 60 haxelib run hxcpp stress/stress.cppia > run.log 2>&1 || { fail=$((fail+1)); [ $fail -le 3 ] && tail -3 run.log; }
+          done
+          echo "unfixed stress: $fail of 3000 failed" | tee -a $GITHUB_STEP_SUMMARY
+
+      - name: "Unfixed: stress under gdb until it crashes"
         run: |
           EXE=$(haxelib libpath hxcpp)bin/LinuxArm64/Cppia
-          ls -l $(haxelib libpath hxcpp)bin/*/
-          crashes=0
-          for i in $(seq 1 $RUNS); do
-            timeout 300 gdb -q -batch -ex "handle SIGSEGV stop print nopass" -ex "handle SIGBUS stop print nopass" -ex run \
-              -ex "bt 60" -ex "info registers" -ex "x/12i \$pc-24" -ex "info threads" -ex "thread apply all bt 40" \
-              --args $EXE export/cppia/threads.cppia > gdb.log 2>&1
-            if grep -qE "SIGSEGV|SIGBUS" gdb.log; then
-              crashes=$((crashes+1)); echo "===== run $i crashed"; grep -vE "^\[(New Thread|Thread .* exited)" gdb.log | head -700
-              [ $crashes -ge 3 ] && break
-            fi
+          for i in $(seq 1 400); do
+            timeout 120 gdb -q -batch -ex "handle SIGSEGV stop print nopass" -ex run \
+              -ex "bt 12" -ex "info registers x0 x1 x2 x3 pc" -ex "x/6i \$pc-12" -ex "x/4gx \$x1" -ex "x/4gx \$x0" \
+              --args $EXE stress/stress.cppia > gdb.log 2>&1
+            if grep -q SIGSEGV gdb.log; then echo "===== run $i crashed"; grep -vE "^\[(New Thread|Thread .* exited)" gdb.log | head -80; break; fi
           done
-          echo "gdb: $crashes crashes in $i runs" | tee -a $GITHUB_STEP_SUMMARY
+          echo "gdb stress: stopped at run $i" | tee -a $GITHUB_STEP_SUMMARY
+
+      - name: Apply the fix and rebuild the host
+        run: |
+          HXCPP=$(haxelib libpath hxcpp)
+          git -C $HXCPP apply $PWD/stress/cppia-fix.patch
+          git -C $HXCPP diff --stat
+          haxe --cwd ${HXCPP}project/ -D source-header='' -D HXCPP_DEBUG_LINK compile-cppia-arm64.hxml
+
+      - name: "Fixed: stress"
+        run: |
+          fail=0
+          for i in $(seq 1 3000); do
+            timeout 60 haxelib run hxcpp stress/stress.cppia > run.log 2>&1 || { fail=$((fail+1)); [ $fail -le 3 ] && tail -3 run.log; }
+          done
+          echo "fixed stress: $fail of 3000 failed" | tee -a $GITHUB_STEP_SUMMARY
+
+      - name: "Fixed: the threads test"
+        working-directory: tests/threads
+        run: |
+          fail=0
+          for i in $(seq 1 100); do
+            timeout 120 haxelib run hxcpp export/cppia/threads.cppia > run.log 2>&1 || { fail=$((fail+1)); echo "run $i failed"; grep -nE "THREAD ABORTED|Running cases|^ +test" run.log | tail -4; }
+          done
+          echo "fixed threads, no jit: $fail of 100 failed" | tee -a $GITHUB_STEP_SUMMARY
+          fail=0
+          for i in $(seq 1 100); do
+            CPPIA_IS_JIT=1 timeout 120 haxelib run hxcpp export/cppia/threads.cppia -jit > run.log 2>&1 || { fail=$((fail+1)); echo "run $i failed"; grep -nE "THREAD ABORTED|Running cases|^ +test" run.log | tail -4; }
+          done
+          echo "fixed threads, jit: $fail of 100 failed" | tee -a $GITHUB_STEP_SUMMARY
