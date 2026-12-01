@@ -111,10 +111,10 @@ jobs:
       - name: "Unfixed: stress under gdb until it crashes"
         run: |
           EXE=$(haxelib libpath hxcpp)bin/LinuxArm64/Cppia
-          for i in $(seq 1 400); do
+          for i in $(seq 1 1500); do
             timeout 120 gdb -q -batch -ex "handle SIGSEGV stop print nopass" -ex run \
               -ex "bt 12" -ex "info registers x0 x1 x2 x3 pc" -ex "x/6i \$pc-12" -ex "x/4gx \$x1" -ex "x/4gx \$x0" \
-              --args $EXE stress/stress.cppia > gdb.log 2>&1
+              --args $EXE stress/stress.cppia > gdb.log 2>&1 || true
             if grep -q SIGSEGV gdb.log; then echo "===== run $i crashed"; grep -vE "^\[(New Thread|Thread .* exited)" gdb.log | head -80; break; fi
           done
           echo "gdb stress: stopped at run $i" | tee -a $GITHUB_STEP_SUMMARY
