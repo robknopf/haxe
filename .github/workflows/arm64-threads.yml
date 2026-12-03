@@ -1,4 +1,4 @@
-# Runs the cppia threads test many times on arm64, with one compiler and one hxcpp per job.
+# Runs the cppia constant stress scripts many times on arm64, without and with the fix, on one compiler and one hxcpp per job.
 name: arm64 cppia threads
 on:
   push:
@@ -95,10 +95,13 @@ jobs:
         working-directory: tests/threads
         run: haxe build.hxml --cppia export/cppia/threads.cppia
 
-      - name: Build the stress test
+      - name: Build the stress scripts
         run: |
           python3 stress/gen.py stress/Main.hx
           haxe --cwd stress --main Main --cppia stress.cppia
+          mkdir stress/barrier
+          python3 stress/gen_barrier.py stress/barrier/Main.hx 60 30 6
+          haxe --cwd stress/barrier --main Main --cppia barrier.cppia
 
       - name: "Unfixed: stress"
         run: |
@@ -108,16 +111,13 @@ jobs:
           done
           echo "unfixed stress: $fail of 3000 failed" | tee -a $GITHUB_STEP_SUMMARY
 
-      - name: "Unfixed: stress under gdb until it crashes"
+      - name: "Unfixed: stress with a spin start"
         run: |
-          EXE=$(haxelib libpath hxcpp)bin/LinuxArm64/Cppia
-          for i in $(seq 1 1500); do
-            timeout 120 gdb -q -batch -ex "handle SIGSEGV stop print nopass" -ex run \
-              -ex "bt 12" -ex "info registers x0 x1 x2 x3 pc" -ex "x/6i \$pc-12" -ex "x/4gx \$x1" -ex "x/4gx \$x0" \
-              --args $EXE stress/stress.cppia > gdb.log 2>&1 || true
-            if grep -q SIGSEGV gdb.log; then echo "===== run $i crashed"; grep -vE "^\[(New Thread|Thread .* exited)" gdb.log | head -80; break; fi
+          fail=0
+          for i in $(seq 1 3000); do
+            timeout 60 haxelib run hxcpp stress/barrier/barrier.cppia > run.log 2>&1 || { fail=$((fail+1)); [ $fail -le 3 ] && tail -3 run.log; }
           done
-          echo "gdb stress: stopped at run $i" | tee -a $GITHUB_STEP_SUMMARY
+          echo "unfixed spin start: $fail of 3000 failed" | tee -a $GITHUB_STEP_SUMMARY
 
       - name: Apply the fix and rebuild the host
         run: |
@@ -126,24 +126,10 @@ jobs:
           git -C $HXCPP diff --stat
           haxe --cwd ${HXCPP}project/ -D source-header='' -D HXCPP_DEBUG_LINK compile-cppia-arm64.hxml
 
-      - name: "Fixed: stress"
+      - name: "Fixed: stress with a spin start"
         run: |
           fail=0
           for i in $(seq 1 3000); do
-            timeout 60 haxelib run hxcpp stress/stress.cppia > run.log 2>&1 || { fail=$((fail+1)); [ $fail -le 3 ] && tail -3 run.log; }
+            timeout 60 haxelib run hxcpp stress/barrier/barrier.cppia > run.log 2>&1 || { fail=$((fail+1)); [ $fail -le 3 ] && tail -3 run.log; }
           done
-          echo "fixed stress: $fail of 3000 failed" | tee -a $GITHUB_STEP_SUMMARY
-
-      - name: "Fixed: the threads test"
-        working-directory: tests/threads
-        run: |
-          fail=0
-          for i in $(seq 1 100); do
-            timeout 120 haxelib run hxcpp export/cppia/threads.cppia > run.log 2>&1 || { fail=$((fail+1)); echo "run $i failed"; grep -nE "THREAD ABORTED|Running cases|^ +test" run.log | tail -4; }
-          done
-          echo "fixed threads, no jit: $fail of 100 failed" | tee -a $GITHUB_STEP_SUMMARY
-          fail=0
-          for i in $(seq 1 100); do
-            CPPIA_IS_JIT=1 timeout 120 haxelib run hxcpp export/cppia/threads.cppia -jit > run.log 2>&1 || { fail=$((fail+1)); echo "run $i failed"; grep -nE "THREAD ABORTED|Running cases|^ +test" run.log | tail -4; }
-          done
-          echo "fixed threads, jit: $fail of 100 failed" | tee -a $GITHUB_STEP_SUMMARY
+          echo "fixed spin start: $fail of 3000 failed" | tee -a $GITHUB_STEP_SUMMARY
